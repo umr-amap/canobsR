@@ -374,8 +374,27 @@ is refused with a message. `out_dir` must be another folder than `mosaics_dir`.
 ### Mosaics missing after `align_mosaics()`
 
 The mosaics that could not be aligned (`status` `failed` in `align_journal.csv`) are not in `out_dir`.
-`align_mosaics()` ends with a warning listing them, and `aggregate_mosaics()` with a warning for the files it could
-not aggregate. Run the same command again to retry them (other options: `?align_mosaics`).
+`align_mosaics()` ends with a summary of each mosaic and a warning listing them, and `aggregate_mosaics()` with a
+warning for the files it could not aggregate. Run the same command again to retry them (the summary says what to try;
+other options: `?align_mosaics`).
+
+### Half of the dates `failed` (`no shift found in the matching window`), maps of predictions at 0.7 m
+
+**Cause.** Seen with maps of predictions (probability of a phenological class, 0.7 m) made from the 13 mosaics of
+one old Time-SIFT chunk, aligned on a well placed map of predictions with `method = "global"`: 7 dates failed
+(`no shift found in the matching window`, or a reliability under 50 %), because such a map changes with the season.
+The 6 others were measured with the same shift, about (7.3, 1.2) m, which was the shift of the whole chunk, but the
+log of each date (two lines per failure, `failed:` then `FAILED: no transformation`) made the whole run look failed.
+There was no `plan.csv` (chunk made by an older version), so each date was measured alone; and the matching was done
+at 0.5 m, finer than the maps, with windows counted in pixels of 0.5 m.
+
+**Corrected.** One line per date, and a **summary** at the end (result, shift and quality of each date, then what
+to do). When several dates measured have the same shift, the summary proposes `same_geometry = TRUE` (all the mosaics
+of the folder: one chunk) or `plan = data.frame(date, chunk)`: each date then gets the shift of its chunk, measured
+(global) as the median of up to 5 dates, and a date whose own measure differs is marked `CHECK`. The matching is
+done at the pixel size of the coarsest raster (at least 0.5 m), and the defaults of `window_size`, `max_shift` and
+`grid_res` are distances converted to pixels at that resolution (`?align_mosaics`, section Parameters of AROSICS in
+pixels).
 
 ### `MemoryError: Unable to allocate ... GiB` in `aggregate_mosaics()`
 
