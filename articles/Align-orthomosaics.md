@@ -29,24 +29,26 @@ the previous date, or the closest of several dated references) and
 
 For each mosaic (the *target*):
 
-1.  its **reference** (`mode`) is aggregated to 0.5 m
-    (`ref_resolution`): at 5 cm the result is practically the same, many
-    times slower. An RGB raster (a reference orthophoto, or a mosaic of
-    the series in mode `"previous"`) is converted to grey, the mean of
-    its RGB bands (white background = no data). A single-band reference,
-    such as a lidar model, keeps its values (band 1, only aggregated):
-    the channels of an RGB image are averaged, never the values of a
-    lidar model. AROSICS then matches the grey level of the mosaic with
-    this band;
+1.  its **reference** (`mode`) is aggregated to the **matching
+    resolution** (`ref_resolution = "auto"`): 0.5 m when the reference
+    and the mosaics are finer (at 5 cm the result is practically the
+    same, many times faster), otherwise the pixel size of the coarsest
+    of them (e.g. 0.7 m: never finer than the rasters). An RGB raster (a
+    reference orthophoto, or a mosaic of the series in mode
+    `"previous"`) is converted to grey, the mean of its RGB bands (white
+    background = no data). A single-band reference, such as a lidar
+    model, keeps its values (band 1, only aggregated): the channels of
+    an RGB image are averaged, never the values of a lidar model.
+    AROSICS then matches the grey level of the mosaic with this band;
 2.  AROSICS measures the shift between the target and the reference
     (`method`):
-    - `"local"` (default): on a **grid of tie points** (one every 200
-      pixels of the target, i.e. 10 m at 5 cm), by correlation of 200 x
-      200 pixel windows of the reference (100 m at 0.5 m), and removes
-      the unreliable points;
+    - `"local"` (default): on a **grid of tie points** (one every 10 m:
+      200 pixels of a target at 5 cm), by correlation of windows of 100
+      m of the reference (200 x 200 pixels at 0.5 m), and removes the
+      unreliable points;
     - `"global"`: **one shift** for the whole mosaic, by correlation of
-      a single 512 x 512 pixel window of the reference (256 m at 0.5 m),
-      at the centre of the overlap or at `window_pos`;
+      a single window of 256 m of the reference (512 x 512 pixels at 0.5
+      m), at the centre of the overlap or at `window_pos`;
 3.  the correction is applied to the whole target, at its own
     resolution, and the aligned mosaic is written in `out_dir` with the
     same file name:
@@ -117,11 +119,10 @@ per year or per season (e.g. a few mosaics carefully aligned on a lidar
 model, one per season).
 
 In all the modes, the reference can be in **another coordinate system**
-than the mosaics (e.g. a lidar model in another EPSG): its 0.5 m
-version, in `out_dir/_references/`, is then made in the system of the
-mosaics; the reference itself is not modified. A reference without
-coordinate system is refused (define it first, e.g. with
-`gdal_edit.py -a_srs`).
+than the mosaics (e.g. a lidar model in another EPSG): its grey version,
+in `out_dir/_references/`, is then made in the system of the mosaics;
+the reference itself is not modified. A reference without coordinate
+system is refused (define it first, e.g. with `gdal_edit.py -a_srs`).
 
 ## Local or global?
 
@@ -164,6 +165,10 @@ the next one, up to 3), and applies them to the other mosaics of the
 chunk. Measuring the shifts is the longest step: a series of 100 dates
 in 11 chunks needs 11 measures instead of 100.
 
+It also aligns the mosaics that **cannot be measured** themselves
+(clouds, another season, little texture): they get the shifts of their
+chunk.
+
 This is only valid for mosaics of the **same chunk** aligned on the
 **same reference**: in mode `"nearest"`, the mosaics of a chunk with
 different nearest references get one measure per reference; mosaics not
@@ -172,6 +177,61 @@ journal gives, for each mosaic, the mosaic on which its shifts were
 measured. `share_by_chunk = FALSE` measures every mosaic (for example to
 check that a chunk is consistent); `plan = "..."` gives the plan when it
 is elsewhere.
+
+**Without `plan.csv`** (mosaics made by an older version of canobsR, or
+maps derived from the mosaics), say which mosaics share their geometry:
+
+``` r
+
+# all the mosaics of the folder come from one chunk
+align_mosaics(mosaics, "D:/bouamir/3_aligned", reference = lidar, same_geometry = TRUE)
+# several chunks: a table with a column chunk, and a column date (YYYYMMDD), epoch or file
+plan <- data.frame(date  = c("20220427", "20220511", "20220525", "20220608"),
+                   chunk = c("A",        "A",        "B",        "B"))
+align_mosaics(mosaics, "D:/bouamir/3_aligned", reference = lidar, plan = plan)
+```
+
+**How the shifts of a chunk are measured.** `method = "local"`: on the
+mosaic covering the largest area (if it fails, on the next one, up to
+`max_candidates`, 3). `method = "global"`, seconds per measure: on up to
+5 mosaics of the chunk (largest first, until 5 measures succeed), and
+the **median** of their shifts is applied to the whole chunk. A mosaic
+whose own measure differs from this median by more than 2 pixels (at
+least 1 m) is marked `CHECK` (summary, column `message` of the journal,
+warning): it received the shift of the chunk, but may not have the same
+geometry (another chunk or another drone in the folder): align it apart
+if so (`epochs`, or its own chunk in `plan`).
+
+## Maps derived from the mosaics, coarser rasters
+
+[`align_mosaics()`](https://umr-amap.github.io/canobsR/reference/align_mosaics.md)
+aligns any dated single-band or RGB rasters, not only orthomosaics: for
+example maps of predictions (probability of a class, at 0.7 m) made from
+mosaics that were not aligned, on a map of predictions that is well
+placed. Two things differ from 5 cm mosaics:
+
+- **the resolution**: the matching is done at the pixel size of the
+  coarsest raster (here 0.7 m), and the defaults of the AROSICS
+  parameters are distances converted to pixels at this resolution
+  (window of 256 m = 366 pixels at 0.7 m for `"global"`; the log prints
+  them);
+- **the content changes from date to date**: a map of a phenological
+  state does not look the same in another season, so many dates cannot
+  be measured. All the maps made from one Time-SIFT chunk have its
+  geometry: give it (`same_geometry = TRUE` or `plan`), and each date
+  gets the shift of its chunk, measured on the dates that match.
+
+``` r
+
+align_mosaics("D:/preds/2026", "D:/preds/2026_aligned", method = "global",
+              reference = "D:/preds/20251227_pred.tif", same_geometry = TRUE)
+```
+
+If the orthomosaics themselves are available, aligning them (better
+texture) and applying the same shift to the maps is more robust: with
+`method = "global"`, the shift of each date is in the journal
+(`shift_x_m`, `shift_y_m`), and `terra::shift(terra::rast(map), dx, dy)`
+moves a map the same way.
 
 ## When the alignment is poor in a part of the site
 
@@ -327,9 +387,9 @@ refuses `mosaics_dir` itself or a folder inside it). In `out_dir`: the
 aligned mosaics, `align_journal.csv`, `tie_points/` (the tie points of
 each measure: position, shift, reliability, and the map of the shifts
 `<mosaic>_vector_map.jpeg`), `transforms/` (the shifts measured, applied
-to the other mosaics of the chunk), `_references/` (the 0.5 m
-references, kept to save time when running again), `logs/` (the log of
-the run, and `gdal_warnings.log`: the warnings of GDAL, such as
+to the other mosaics of the chunk), `_references/` (the grey references,
+kept to save time when running again), `logs/` (the log of the run, and
+`gdal_warnings.log`: the warnings of GDAL, such as
 `Value 255 ... changed to 254`, kept out of the console and counted in
 one line at the end) and `dem/` (with `dem = TRUE`).
 
@@ -347,17 +407,25 @@ where a match was tried), `n_points` (valid tie points), `rejected_pct`
 (% estimated by AROSICS: median of the valid tie points for local, of
 the single window for global), the shifts. The mosaics that received the
 transformation of another mosaic of their chunk (`transform_from`) have
-no values of their own. The number of valid points is not a measure of
-the accuracy: look at the aligned mosaics in QGIS (swipe between two
-dates).
+no values of their own (with `method = "global"`, `shift_x_m` and
+`shift_y_m` give the shift applied to them). The number of valid points
+is not a measure of the accuracy: look at the aligned mosaics in QGIS
+(swipe between two dates).
 
 `status` is `anchor`, `done` or `failed` (with the error in `message`):
 a mosaic fails when fewer than 10 tie points are reliable (clouds, haze,
 flight over another area, very different season): it is then not used as
 a reference.
 [`align_mosaics()`](https://umr-amap.github.io/canobsR/reference/align_mosaics.md)
-ends with a **warning** listing the mosaics that failed: they are not in
-`out_dir`, so the next steps do not have them.
+ends with a **summary** (also in `out_dir/logs/align.log`): one line per
+mosaic with its result (`aligned`, `NOT aligned` or `CHECK`), its shift,
+the quality of the measure and a note (the cause of a failure, or the
+mosaic whose shift it received); then, if some mosaics are not aligned,
+what to try. When several mosaics measured have the same shift, the
+summary says so: they probably come from one chunk, and
+`same_geometry = TRUE` (or `plan`) gives that shift to the mosaics that
+could not be measured. A **warning** then lists the mosaics not aligned:
+they are not in `out_dir`, so the next steps do not have them.
 
 **Provenance**: column `versions` of the journal (canobsR and its
 commit, AROSICS, GDAL), and, in the metadata of each aligned GeoTIFF,
@@ -381,28 +449,32 @@ with the values used on the canobs sites:
 
 | Option | Default |  |
 |----|----|----|
-| `ref_resolution` | 0.5 | resolution of the grey reference (m) |
+| `ref_resolution` | `"auto"` | matching resolution (m): the pixel of the coarsest raster, at least 0.5 m |
 | `min_ref_coverage` | 0.9 | `"previous"`: minimum coverage of a reference, relative to the largest mosaic |
-| `grid_res` | 200 | local: distance between tie points, pixels of the mosaic (200 x 0.05 m = 10 m) |
-| `window_size` | 200 (local), 512 (global) | size of the matching windows, pixels of the reference (200 x 0.5 m = 100 m) |
+| `grid_res` | 10 m | local: distance between tie points, pixels of the mosaic (200 at 5 cm) |
+| `window_size` | 100 m (local), 256 m (global) | size of the matching windows, pixels at `ref_resolution` (200 and 512 at 0.5 m) |
 | `window_pos` | centre of the overlap | global: `c(x, y)` centre of the matching window, map units of the reference |
 | `min_reliability` | 60 (local), 50 (global) | reliability estimated by AROSICS (%): local, below it a tie point is rejected; global, below it the mosaic fails |
-| `max_shift` | 60 | largest shift searched, pixels of the reference (60 x 0.5 m = 30 m) |
+| `max_shift` | 30 m | largest shift searched, pixels at `ref_resolution` (60 at 0.5 m) |
 | `max_iter` | 100 | iterations of the matching |
 | `n_cores` | `"auto"` | parallel processes: processors minus a few, limited by the memory (each process holds a copy of the mosaic band used for matching, ~2.5 GB for 300 ha at 5 cm); an argument of the function |
 | `max_memory_gb` | 75 % of the RAM | memory that AROSICS may use, for `n_cores = "auto"` |
 | `min_points` | 10 | local: fewer reliable tie points, failure |
 | `epochs` | all | names of the mosaics to align, e.g. `c("20220427", "20220511")` |
-| `share_by_chunk` | TRUE | one measure per chunk and reference (needs `plan.csv`) |
-| `plan` | found | `plan.csv` of [`generate_mosaics()`](https://umr-amap.github.io/canobsR/reference/generate_mosaics.md) |
-| `max_candidates` | 3 | mosaics of a chunk tried in turn if the measure fails |
+| `share_by_chunk` | TRUE | one measure per chunk and reference (needs `plan.csv`, `plan` or `same_geometry`) |
+| `plan` | found | `plan.csv` of [`generate_mosaics()`](https://umr-amap.github.io/canobsR/reference/generate_mosaics.md), another CSV or a data.frame (`chunk` and `date`, `epoch` or `file`) |
+| `same_geometry` | FALSE | all the mosaics: one chunk (an argument of the function) |
+| `max_candidates` | 3 (local), all (global) | mosaics of a chunk tried in turn if the measure fails |
 
 The parameters of AROSICS are in pixels, as in AROSICS itself, but not
 all of the same image: `grid_res` in pixels of the mosaic, `window_size`
-and `max_shift` in pixels of the grey reference (`ref_resolution`). For
-a value in metres: pixels = metres / pixel size, e.g. a tie point every
-25 m on mosaics at 5 cm: `grid_res = 25 / 0.05 = 500`; with
-`ref_resolution = 0.25`, `window_size = 200` covers 50 m instead of 100
-m
+and `max_shift` in pixels at the matching resolution (`ref_resolution`).
+Their **defaults are distances** (table above), converted to pixels at
+the resolution found, so that they cover the same ground for mosaics at
+5 cm or maps at 0.7 m; the log prints the values used
+(e.g. `window_size 366 px = 256 m`). A value given is in pixels: pixels
+= metres / pixel size, e.g. a tie point every 25 m on mosaics at 5 cm:
+`grid_res = 25 / 0.05 = 500`; one window of 500 m at 0.7 m:
+`window_size = 500 / 0.7 = 714`
 ([`?align_mosaics`](https://umr-amap.github.io/canobsR/reference/align_mosaics.md),
-section Parameters of AROSICS in metres).
+section Parameters of AROSICS in pixels).
