@@ -41,6 +41,12 @@ except Exception:  # noqa: BLE001 - GDAL is checked by canobs_setup()
 
 
 N_CORES, MAX_MEMORY_GB = 'auto', 'auto'          # set by align_series()
+_LAST_CPUS = None                                 # last choice of processes printed (printed again only if it changes)
+
+# Default sizes of the AROSICS parameters, in metres: converted to pixels of the matching resolution (window_size,
+# max_shift) or of each mosaic (grid_res), so that they cover the same distance whatever the pixel size
+DEFAULT_M = {'window_local': 100.0, 'window_global': 256.0, 'max_shift': 30.0, 'grid': 10.0}
+MIN_REF_RESOLUTION = 0.5                          # the matching is never done finer than this (m)
 
 
 def n_cpus(n=None, images=()):
@@ -60,9 +66,33 @@ def n_cpus(n=None, images=()):
             ds = None
     except Exception:  # noqa: BLE001 - size unknown: default estimate
         per = 2.0
+    global _LAST_CPUS
     k, why = auto_workers(per, n, MAX_MEMORY_GB, cap=60 if sys.platform == 'win32' else None)
-    log(f'    AROSICS processes: {why}')
+    if why != _LAST_CPUS:
+        log(f'    AROSICS processes: {why}')
+        _LAST_CPUS = why
     return k
+
+
+def pixel_size(path, dst_wkt=None):
+    """Pixel size of a raster (the larger of x and y), in the units of dst_wkt (WKT) if given, else its own."""
+    from osgeo import gdal
+    ds = gdal.Open(path)
+    if dst_wkt:
+        ds = gdal.AutoCreateWarpedVRT(ds, None, dst_wkt)
+    gt = ds.GetGeoTransform()
+    ds = None
+    return max(abs(gt[1]), abs(gt[5]))
+
+
+def _px(metres, res):
+    """pixels covering `metres` at `res` m per pixel (at least 1)."""
+    return max(1, int(round(metres / res)))
+
+
+def _m(px, res):
+    """'N px = M m' for the log."""
+    return f'{px} px = {px * res:.0f} m'
 
 
 def date_of(name):
@@ -230,7 +260,7 @@ def coregister(ref, target, out, grid_res=200, window_size=200, max_shift=60, ma
                                          f'arrows: shift x 15; colour: shift (m); no arrow: no valid tie point')
     if n < min_points:
         raise RuntimeError(f'only {n} valid tie points of {len(tab)} candidates (minimum {min_points}): mosaic too '
-                           f'different from the reference (clouds, other season, little overlap?)')
+                           f'different from the reference (clouds, other season, little texture or overlap?)')
     crl.correct_shifts()
     os.replace(tmp, out)
     info = crl.coreg_info
@@ -296,6 +326,7 @@ def coregister_global(ref, target, out, window_size=512, window_pos=None, max_sh
     Global co-registration: one X/Y shift for the whole mosaic, measured by AROSICS COREG in one matching window
     (window_size pixels of the reference, at window_pos (x, y in map units) or at the centre of the overlap). The
     mosaic is not resampled: only its origin moves. Returns (statistics, transformation) like coregister().
+    out None: only measured, nothing written.
     """
     from arosics import COREG
     from osgeo import gdal
@@ -317,14 +348,13 @@ def coregister_global(ref, target, out, window_size=512, window_pos=None, max_sh
         return c
     c = with_fewer_processes(run, n_cpus(n_cores, (ref, target)), log=log)
     if not c.success:
-        raise RuntimeError('no shift found in the matching window (clouds, other season, little texture or overlap?): '
-                           'try another window_pos or a larger window_size, or method = "local"')
+        raise RuntimeError('no shift found in the matching window (clouds, other season, little texture or overlap?)')
     rel = float(c.shift_reliability) if c.shift_reliability is not None else None
     if rel is not None and rel < min_reliability:
-        raise RuntimeError(f'shift found, but its reliability is {rel:.0f} % (minimum {min_reliability} %): try another '
-                           f'window_pos or a larger window_size, or method = "local"')
+        raise RuntimeError(f'shift found, but its reliability is {rel:.0f} % (minimum {min_reliability} %)')
     dx, dy = float(c.x_shift_map), float(c.y_shift_map)
-    _shift_copy(target, out, dx, dy)
+    if out:
+        _shift_copy(target, out, dx, dy)
     transform = {'type': 'global', 'x_shift_map': dx, 'y_shift_map': dy}
     stats = {'n_candidates': '', 'n_points': '', 'rejected_pct': '', 'reliability': round(rel, 1) if rel is not None else '',
              'shift_x_m': round(dx, 3), 'shift_y_m': round(dy, 3), 'shift_max_m': round((dx ** 2 + dy ** 2) ** 0.5, 3)}
@@ -389,26 +419,50 @@ def _fmt(s):
 
 
 def _chunks_of(mosaics, plan):
-    """{epoch: chunk} from plan.csv of generate_mosaics() (a mosaic named <site_name><epoch>.tif)."""
-    if not plan or not os.path.isfile(plan):
+    """
+    {epoch: chunk}: which mosaics share their geometry. `plan`: plan.csv of generate_mosaics(), or another CSV, or a
+    list of rows (dicts), with a column `chunk` and one of: `file` (file name, with or without .tif), `epoch` (found
+    in the file name, between separators: '20260112' or '20260112_droneA' in 'MBAL_20260112_droneA.tif' or
+    '20260112_pred.tif'), `date` (YYYYMMDD, or YYYY-MM-DD: the date in the file name).
+    """
+    if not plan:
         return {}
-    with open(plan, newline='', encoding='utf-8') as f:
-        rows = list(csv.DictReader(f))
-    ep_chunk = {r['epoch']: r['chunk'] for r in rows}
+    if isinstance(plan, str):
+        if not os.path.isfile(plan):
+            return {}
+        with open(plan, newline='', encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f))
+    else:
+        rows = list(plan)
+    if rows and 'chunk' not in rows[0]:
+        raise ValueError(f'plan: a column "chunk" is needed (columns: {", ".join(rows[0])})')
+    keys = [k for k in ('file', 'epoch', 'date') if rows and k in rows[0]]
+    if rows and not keys:
+        raise ValueError(f'plan: a column "file", "epoch" or "date" is needed with "chunk" (columns: {", ".join(rows[0])})')
     out = {}
     for d, e, p in mosaics:
-        hits = [x for x in ep_chunk if e == x or e.endswith(x)]
-        if hits:
-            out[e] = ep_chunk[max(hits, key=len)]
+        hit = None
+        if 'file' in keys:
+            names = {os.path.basename(p).lower(), e.lower()}
+            hit = next((r for r in rows if str(r['file']).lower() in names
+                        or os.path.splitext(str(r['file']))[0].lower() in names), None)
+        if hit is None and 'epoch' in keys:
+            hits = [r for r in rows if e == str(r['epoch']) or re.search(
+                r'(?<![A-Za-z0-9])' + re.escape(str(r['epoch'])) + r'(?![A-Za-z0-9])', e)]
+            hit = max(hits, key=lambda r: len(str(r['epoch']))) if hits else None
+        if hit is None and 'date' in keys:
+            hit = next((r for r in rows if str(r['date']).replace('-', '') == d), None)
+        if hit is not None and str(hit['chunk']) not in ('', 'None', 'NA'):
+            out[e] = str(hit['chunk'])
     return out
 
 
-def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolution=0.5,
-                 min_ref_coverage=0.9, grid_res=200, window_size=200, max_shift=60, max_iter=100, n_cores=None,
+def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolution='auto',
+                 min_ref_coverage=0.9, grid_res=None, window_size=None, max_shift=None, max_iter=100, n_cores=None,
                  min_points=10, resampling='cubic', overwrite=False, on_error='continue', epochs=None,
-                 plan=None, share_by_chunk=True, max_candidates=3, max_memory_gb='auto', method='local',
+                 plan=None, share_by_chunk=True, max_candidates=None, max_memory_gb='auto', method='local',
                  window_pos=None, min_reliability=None, dem_dir=None, provenance=None, out_file=None,
-                 vector_map=True):
+                 vector_map=True, same_geometry=False):
     """
     Aligns all the dated mosaics of mosaics_dir; results in out_dir (same file names), with align_journal.csv,
     the tie points (tie_points/), the transformations (transforms/) and the grey references (_references/).
@@ -417,13 +471,18 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
 
     Mosaics of the same Time-SIFT chunk (plan.csv of generate_mosaics) have the same geometry: with share_by_chunk,
     the transformation is measured once per chunk and reference, on its mosaic covering the largest area (or the
-    next ones, up to max_candidates, if it fails), then applied to the other mosaics of the chunk.
+    next ones, up to max_candidates, if it fails), then applied to the other mosaics of the chunk. plan: a CSV or a
+    list of rows (see _chunks_of()); same_geometry: all the mosaics have the same geometry (one chunk, no plan).
+
+    ref_resolution 'auto': the matching is done at the pixel size of the coarsest raster (reference or mosaic), and
+    never finer than 0.5 m. window_size, max_shift (pixels at ref_resolution) and grid_res (pixels of each mosaic)
+    default to fixed distances (DEFAULT_M), converted to pixels.
     dem_dir: folder of the elevation models of the mosaics (same file names): each is moved with the transformation
     of its orthomosaic, in out_dir/dem. The inputs are never modified: out_dir must not be mosaics_dir (or inside it).
     Returns the journal (list of dicts).
     """
-    global N_CORES, MAX_MEMORY_GB
-    N_CORES, MAX_MEMORY_GB = n_cores or 'auto', max_memory_gb
+    global N_CORES, MAX_MEMORY_GB, _LAST_CPUS
+    N_CORES, MAX_MEMORY_GB, _LAST_CPUS = n_cores or 'auto', max_memory_gb, None
     t_start = time.time()
     if min_reliability is None:              # AROSICS: 60 % for the tie points (local); canobsR: 50 % (global)
         min_reliability = 60 if method == 'local' else 50
@@ -442,12 +501,6 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
     gdal_log = _quiet_gdal_warnings(out_dir)
     from . import provenance as prov
     versions_txt = prov.text(provenance, arosics=True)
-    params = {'method': method, 'mode': mode, 'ref_resolution': ref_resolution, 'max_shift': max_shift,
-              'max_iter': max_iter, 'resampling': resampling}
-    params.update({'grid_res': grid_res, 'window_size': window_size, 'min_points': min_points,
-                   'min_reliability': min_reliability} if method == 'local'
-                  else {'window_size': window_size, 'window_pos': window_pos, 'min_reliability': min_reliability})
-
     def stamp(path, m, rec):
         """provenance of an aligned file in its metadata"""
         items = {'source': m[2], 'reference': rec.get('reference'), 'transform_from': rec.get('transform_from'),
@@ -493,6 +546,50 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
             log(f'Reference {os.path.basename(r)} in {srs_name(s_r)}, mosaics in {srs_name(srs_series)}: its '
                 f'{ref_resolution} m version is reprojected in {srs_name(srs_series)} (the reference itself is not modified)')
     log(f'Coordinate system of the mosaics: {srs_name(srs_series)}')
+
+    # matching resolution, and the AROSICS parameters in pixels (defaults: fixed distances, see DEFAULT_M)
+    wkt = srs_series.ExportToWkt()
+    px_mosaic = {m[1]: pixel_size(m[2]) for m in mosaics}
+    px_ref = {os.path.basename(r): pixel_size(r, None if same_srs(srs_of(r), srs_series) else wkt)
+              for r in refs_to_check}
+    coarsest = max([(v, k) for k, v in px_ref.items()] + [(v, k) for k, v in px_mosaic.items()])
+    if ref_resolution in (None, 'auto'):
+        ref_resolution = round(max(MIN_REF_RESOLUTION, coarsest[0]), 4)
+        why = (f'pixel of {coarsest[1]}, the coarsest raster' if coarsest[0] > MIN_REF_RESOLUTION
+               else f'reference and mosaics finer: aggregated to {MIN_REF_RESOLUTION} m')
+        log(f'Matching resolution: {ref_resolution} m ({why})')
+    else:
+        ref_resolution = float(ref_resolution)
+        log(f'Matching resolution: {ref_resolution} m (ref_resolution)'
+            + (f'; finer than the pixel of {coarsest[1]} ({coarsest[0]:.3g} m): no detail gained, slower'
+               if ref_resolution < coarsest[0] * 0.99 else ''))
+    if window_size is None:
+        window_size = _px(DEFAULT_M['window_global' if method == 'global' else 'window_local'], ref_resolution)
+    if max_shift is None:
+        max_shift = _px(DEFAULT_M['max_shift'], ref_resolution)
+    window_size, max_shift = int(window_size), int(max_shift)
+    if max_candidates is None:                  # global: seconds per try, every mosaic of a chunk can be tried
+        max_candidates = 3 if method == 'local' else 10 ** 6
+    tol_m = max(1.0, 2 * ref_resolution)        # two measures of the same geometry agree within this (m)
+    grid_of = (lambda m: int(grid_res)) if grid_res else (lambda m: _px(DEFAULT_M['grid'], px_mosaic[m[1]]))  # noqa: E731
+    what = f'AROSICS: window_size {_m(window_size, ref_resolution)}, max_shift {_m(max_shift, ref_resolution)}'
+    if method == 'local':
+        sizes = sorted({px_mosaic[m[1]] for m in mosaics})
+        if grid_res:
+            what += f', grid_res {int(grid_res)} px of the mosaics' + (
+                f' = {int(grid_res) * sizes[0]:.0f} m' if len(sizes) == 1 else '')
+        else:
+            what += (f', a tie point every {DEFAULT_M["grid"]:.0f} m (grid_res '
+                     + (f'{grid_of(mosaics[0])} px of {sizes[0]:.3g} m)' if len(sizes) == 1 else 'in pixels of each mosaic)'))
+        what += f', min_reliability {min_reliability} % per tie point'
+    else:
+        what += f', min_reliability {min_reliability} %' + (f', window at {tuple(window_pos)}' if window_pos else '')
+    log(what)
+    params = {'method': method, 'mode': mode, 'ref_resolution': ref_resolution, 'max_shift': max_shift,
+              'max_iter': max_iter, 'resampling': resampling}
+    params.update({'grid_res': grid_res or f'{DEFAULT_M["grid"]:.0f} m', 'window_size': window_size,
+                   'min_points': min_points, 'min_reliability': min_reliability} if method == 'local'
+                  else {'window_size': window_size, 'window_pos': window_pos, 'min_reliability': min_reliability})
     out_of = lambda m: out_one if single else os.path.join(out_dir, os.path.basename(m[2]))   # noqa: E731
     by_epoch = {m[1]: m for m in mosaics}
     # disk: each aligned mosaic is about the size of its source (LZW), plus 10 % margin and the small references
@@ -507,7 +604,8 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
     finished = lambda e: (jr.get(e, {}).get('status') in ('done', 'anchor')   # noqa: E731
                           and os.path.isfile(jr[e].get('file', ''))
                           and (e not in by_epoch or _same_path(jr[e]['file'], out_of(by_epoch[e])))
-                          and (jr[e].get('method') or 'local') == method)      # other method: aligned again
+                          and (jr[e].get('method') or 'local') == method      # other method: aligned again
+                          and (jr[e].get('chunk') or '') == chunk.get(e, ''))  # other grouping: aligned again
 
     def grey(path, tag):
         """grey ref_resolution version of a raster (cached); returns (path, hectares)."""
@@ -543,10 +641,20 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
         return min(refs, key=lambda r: (abs(_days(r[0], m[0])), _days(r[0], m[0]) < 0))[2]   # tie: the one before
 
     # units: mosaics sharing one transformation (same chunk and same reference), or single mosaics
-    chunk = _chunks_of(mosaics, plan) if share_by_chunk else {}
-    if chunk:
-        log(f'Plan {plan}: {len(set(chunk.values()))} chunks. The transformation is measured once per chunk'
-            + (' and reference' if mode != 'previous' else '') + ', then applied to the other mosaics of the chunk.')
+    if same_geometry and not single:
+        chunk = {m[1]: 'same_geometry' for m in mosaics}
+        log(f'same_geometry: the {len(mosaics)} mosaics have the same geometry (one Time-SIFT chunk): one '
+            'transformation' + (' per reference' if mode == 'nearest' else '') + ', applied to all, measured on '
+            + (f'up to {GROUP_MEASURES} mosaics (median shift)' if method == 'global'
+               else 'the largest mosaic (or the next ones if it fails)') + '.')
+    else:
+        chunk = _chunks_of(mosaics, plan) if share_by_chunk else {}
+        if chunk:
+            alone = len(mosaics) - len(chunk)
+            log(f'Plan {plan if isinstance(plan, str) else "(table)"}: {len(set(chunk.values()))} chunks. The '
+                f'transformation is measured once per chunk' + (' and reference' if mode != 'previous' else '')
+                + ', then applied to the other mosaics of the chunk'
+                + (f'; {alone} mosaic(s) not in the plan, measured one by one.' if alone else '.'))
     units = {}
     for m in mosaics:
         key = (chunk.get(m[1], 'mosaic_' + m[1]), ref_of(m) if mode != 'previous' else '')
@@ -625,10 +733,25 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
                 tag = 'ref_' + re.sub(r'[^A-Za-z0-9_-]', '_', os.path.splitext(os.path.basename(ref_path))[0])
             g, _ = grey(ref_path, tag)
             errors = []
-            for m in u[:max(1, max_candidates)]:
-                k_m = k + 1
-                log(f'[{k_m}/{n_todo}] {m[1]} -> reference {ref_name}'
-                    + (f' (transformation of {key[0]}: {len(u)} mosaics)' if len(u) > 1 else '') + ' ...')
+            group = len(u) > 1
+            if group:
+                log(f'[{k + 1}/{n_todo}] {_group_name(key[0])} ({len(u)} mosaics, same geometry) -> reference '
+                    f'{ref_name}: one transformation, measured on '
+                    + (f'up to {GROUP_MEASURES} of them (median) ...' if method == 'global' else 'one of them ...'))
+            if group and method == 'global':
+                was_done = {m[1] for m in u if finished(m[1])}
+                transform, k = _measure_group_global(u, g, ref_name, key, chunk, cover, out_of, f_tr, jr, k, n_todo,
+                                                      was_done,
+                                                      errors, dict(window_size=window_size, window_pos=window_pos,
+                                                                   max_shift=max_shift, max_iter=max_iter,
+                                                                   n_cores=n_cores, min_reliability=min_reliability),
+                                                      max_candidates, tol_m, method, versions_txt, stamp)
+                if transform is not None:
+                    rep_m = next(m for m in u if jr.get(m[1], {}).get('transform_from') == m[1])
+                    measured[key] = (rep_m[1], out_of(rep_m), 'done')
+                    _write_journal(f_journal, jr)
+            for m in ([] if group and method == 'global' else u[:max(1, max_candidates)]):
+                log(f'    measured on {m[1]} ...' if group else f'[{k + 1}/{n_todo}] {m[1]} -> reference {ref_name} ...')
                 tm = time.time()
                 try:
                     if method == 'global':
@@ -637,7 +760,7 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
                                                              max_iter=max_iter, n_cores=n_cores,
                                                              min_reliability=min_reliability)
                     else:
-                        stats, transform = coregister(g, m[2], out_of(m), grid_res=grid_res, window_size=window_size,
+                        stats, transform = coregister(g, m[2], out_of(m), grid_res=grid_of(m), window_size=window_size,
                                                       max_shift=max_shift, max_iter=max_iter, n_cores=n_cores,
                                                       min_points=min_points, resampling=resampling,
                                                       points_csv=os.path.join(d_pts, m[1] + '.csv'),
@@ -647,8 +770,11 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
                 except KeyboardInterrupt:
                     raise
                 except Exception as ex:  # noqa: BLE001 - next candidate, then recorded in the journal
-                    errors.append(f'{m[1]}: {type(ex).__name__}: {ex}'.replace('\n', ' '))
-                    log(f'    failed: {errors[-1]}' + ('; next mosaic of the chunk' if len(u) > len(errors) else ''))
+                    why = (str(ex) if type(ex) is RuntimeError else f'{type(ex).__name__}: {ex}').replace('\n', ' ')
+                    errors.append(f'{m[1]}: {why}' if group else why)
+                    if group:
+                        more = len(errors) < min(len(u), max(1, max_candidates))
+                        log(f'    not measured on {m[1]}: {why}' + ('; next mosaic of the group' if more else ''))
                     if os.path.isfile(out_of(m) + '.tmp.tif'):
                         os.remove(out_of(m) + '.tmp.tif')
                     continue
@@ -666,7 +792,7 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
                 measured[key] = (m[1], out_of(m), 'done')
                 what = (f'global shift (reliability {stats["reliability"]} %)' if method == 'global'
                         else f'{stats["n_points"]} tie points, median shift')
-                log(f'[{k}/{n_todo}] {m[1]}: {what} ({stats["shift_x_m"]}, {stats["shift_y_m"]}) m, '
+                log(f'[{k}/{n_todo}] {m[1]}: aligned, {what} ({stats["shift_x_m"]}, {stats["shift_y_m"]}) m, '
                     f'{time.time() - tm:.0f} s')
                 _write_journal(f_journal, jr)
                 break
@@ -678,7 +804,12 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
                                     'reference': ref_name, 'transform_from': '', 'method': method, 'status': 'failed',
                                     'coverage_ha': cover.get(m[1], ''), 'seconds': round(time.time() - t0),
                                     'message': ' | '.join(errors), 'versions': versions_txt}
-                log(f'FAILED: no transformation for {key[0]} ({len(u)} mosaic(s)): ' + ' | '.join(errors))
+                n_failed = sum(not finished(m[1]) for m in u)
+                if group:
+                    log(f'[{k}/{n_todo}] {_group_name(key[0])}: NOT aligned ({n_failed} mosaics): no mosaic of the '
+                        f'group could be measured ({len(errors)} tried)')
+                else:
+                    log(f'[{k}/{n_todo}] {u[0][1]}: NOT aligned: {errors[0]}')
                 _write_journal(f_journal, jr)
                 if on_error == 'stop':
                     raise RuntimeError(' | '.join(errors))
@@ -698,7 +829,12 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
                     rec.update(status='anchor', message='same chunk as the anchor, not moved')
                 else:
                     apply_transform(transform, m[2], out_of(m), n_cores=n_cores, resampling=resampling)
-                    rec.update(status='done', message=f'transformation of {done_rep[1]} (same chunk)')
+                    if transform.get('type') == 'global':          # the shift applied (not measured on this mosaic)
+                        dx, dy = transform['x_shift_map'], transform['y_shift_map']
+                        rec.update(shift_x_m=round(dx, 3), shift_y_m=round(dy, 3),
+                                   shift_max_m=round((dx ** 2 + dy ** 2) ** 0.5, 3))
+                    rec.update(status='done', message=('shift of the group (same geometry)' if transform.get('measures')
+                                                       else f'transformation of {done_rep[1]} (same geometry)'))
                 stamp(out_of(m), m, rec)
             except KeyboardInterrupt:
                 raise
@@ -711,23 +847,192 @@ def align_series(mosaics_dir, out_dir, mode='fixed', reference=None, ref_resolut
             rec['seconds'] = round(time.time() - tm)
             jr[m[1]] = rec
             k += 1
-            log(f'[{k}/{n_todo}] {m[1]}: {rec["status"]}, {rec["message"]} ({rec["seconds"]} s)')
+            log(f'[{k}/{n_todo}] {m[1]}: '
+                + ('aligned, ' if rec['status'] == 'done' else rec['status'].replace('failed', 'NOT aligned') + ', ')
+                + f'{rec["message"]} ({rec["seconds"]} s)')
             _write_journal(f_journal, jr)
         durations.append((time.time() - t0) / len(u))
         left = (n_todo - k) * sum(durations) / len(durations)
-        log(f'    remaining about {_fmt(left)}')
+        if left >= 60:
+            log(f'    remaining about {_fmt(left)}')
 
     if dem_dir:
         _align_dems(mosaics, jr, dem_dir, out_dir, unit_tr, n_cores, versions_txt, params)
         _write_journal(f_journal, jr)
 
     rows = [{f: jr[m[1]].get(f, '') for f in JOURNAL_FIELDS} for m in mosaics if m[1] in jr]
-    failed = [r for r in rows if r['status'] == 'failed']
     _summarise_gdal_warnings(gdal_log)
-    log(f'Alignment: {len(rows) - len(failed)}/{len(mosaics)} mosaics aligned'
-        + (f', {len(failed)} failed: ' + ', '.join(r['epoch'] for r in failed) if failed else '')
-        + f' ({_fmt(time.time() - t_start)} for this run). Journal: {f_journal}')
+    _summary(rows, len(mosaics), method=method, mode=mode, ref_resolution=ref_resolution, window_size=window_size,
+             max_shift=max_shift, min_reliability=min_reliability, shared=bool(chunk), out_dir=out_one if single
+             else out_dir, f_journal=f_journal, seconds=time.time() - t_start)
     return rows
+
+
+GROUP_MEASURES = 5                                # global: measures per group of mosaics with the same geometry
+
+
+def _measure_group_global(u, g, ref_name, key, chunk, cover, out_of, f_tr, jr, k, n_todo, was_done, errors, kw,
+                          max_candidates, tol_m, method, versions_txt, stamp):
+    """
+    Global method, mosaics with the same geometry: the shift is measured on up to GROUP_MEASURES mosaics (largest
+    first; at most max_candidates tries), the median shift is applied to them, and the measures that differ from it
+    by more than tol_m are flagged (a mosaic of another geometry?). Returns (transformation or None, k).
+    """
+    import json
+    import statistics
+    ok = []
+    for m in u[:max(1, max_candidates)]:
+        if len(ok) >= GROUP_MEASURES:
+            break
+        tm = time.time()
+        try:
+            stats, tr = coregister_global(g, m[2], None, **kw)
+        except KeyboardInterrupt:
+            raise
+        except Exception as ex:  # noqa: BLE001 - next mosaic of the group
+            why = (str(ex) if type(ex) is RuntimeError else f'{type(ex).__name__}: {ex}').replace('\n', ' ')
+            errors.append(f'{m[1]}: {why}')
+            log(f'    {m[1]}: not measured: {why}')
+            continue
+        ok.append((m, stats, tr, time.time() - tm))
+        log(f'    {m[1]}: ({stats["shift_x_m"]}, {stats["shift_y_m"]}) m, reliability {stats["reliability"]} %')
+    if not ok:
+        return None, k
+    dx = statistics.median(t['x_shift_map'] for _, _, t, _ in ok)
+    dy = statistics.median(t['y_shift_map'] for _, _, t, _ in ok)
+    dist = {m[1]: ((t['x_shift_map'] - dx) ** 2 + (t['y_shift_map'] - dy) ** 2) ** 0.5 for m, _, t, _ in ok}
+    rep_m = min(ok, key=lambda o: dist[o[0][1]])[0]
+    odd = [m[1] for m, _, _, _ in ok if dist[m[1]] > tol_m]
+    transform = {'type': 'global', 'x_shift_map': dx, 'y_shift_map': dy, 'measures': len(ok)}
+    with open(f_tr, 'w', encoding='utf-8') as f:
+        json.dump(transform, f)
+    log(f'    shift of the group: ({dx:.3f}, {dy:.3f}) m, ' + (f'median of {len(ok)} measures' if len(ok) > 1
+                                                             else 'one measure')
+        + (f'; {len(odd)} measure(s) differ by more than {tol_m:.1f} m: {", ".join(odd)}: CHECK that they have the '
+           f'same geometry (journal, column message)' if odd else (', all within %.1f m' % tol_m if len(ok) > 1 else '')))
+    for m, stats, tr, sec in ok:
+        _shift_copy(m[2], out_of(m), dx, dy)
+        own = f'own measure ({stats["shift_x_m"]}, {stats["shift_y_m"]}) m'
+        msg = (f'CHECK: {own} differs by {dist[m[1]]:.2f} m from the shift of the group (same geometry?)'
+               if m[1] in odd else f'{own}; shift of the group: ' + (f'median of {len(ok)} measures' if len(ok) > 1
+                                                                     else 'this measure'))
+        rec = {'epoch': m[1], 'date': m[0], 'chunk': chunk.get(m[1], ''), 'file': out_of(m), 'reference': ref_name,
+               'transform_from': rep_m[1], 'method': method, 'status': 'done', 'coverage_ha': cover.get(m[1], ''),
+               'seconds': round(sec), 'message': msg, 'versions': versions_txt}
+        rec.update(stats)
+        rec.update(shift_x_m=round(dx, 3), shift_y_m=round(dy, 3), shift_max_m=round((dx ** 2 + dy ** 2) ** 0.5, 3))
+        stamp(out_of(m), m, rec)
+        jr[m[1]] = rec
+        k += 0 if m[1] in was_done else 1
+        log(f'[{k}/{n_todo}] {m[1]}: aligned, shift of the group' + (' (CHECK)' if m[1] in odd else ''))
+    return transform, k
+
+
+def _group_name(key):
+    """name of a group of mosaics sharing one transformation, for the log."""
+    return 'all the mosaics' if key == 'same_geometry' else f'chunk {key}'
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _shift_groups(measured, tol):
+    """
+    Largest set of measured shifts that agree (each within `tol` metres of their median): [(epoch, dx, dy)].
+    measured: [(epoch, dx, dy)].
+    """
+    best = []
+    for e0, x0, y0 in measured:
+        near = [(e, x, y) for e, x, y in measured if ((x - x0) ** 2 + (y - y0) ** 2) ** 0.5 <= tol]
+        if len(near) > len(best):
+            best = near
+    return best
+
+
+def _summary(rows, n_mosaics, method, mode, ref_resolution, window_size, max_shift, min_reliability, shared, out_dir,
+             f_journal, seconds):
+    """Table of the result of each mosaic, then what to do about the mosaics not aligned."""
+    rule = '=' * 100
+    by = {r['epoch']: r for r in rows}
+    failed = [r for r in rows if r['status'] == 'failed']
+    ok = [r for r in rows if r['status'] in ('done', 'anchor')]
+    w = max([len(r['epoch']) for r in rows] + [6])
+    lines = [rule, f'SUMMARY: {len(ok)} of {n_mosaics} mosaics aligned'
+             + (f', {len(failed)} NOT aligned' if failed else '') + f' (method {method}, mode {mode}; '
+             f'{_fmt(seconds)} for this run)', '',
+             f'  {"mosaic":<{w}}  {"result":<12}  {"shift x, y (m)":>16}  {"quality":<18}  note']
+    for r in rows:
+        src = by.get(r.get('transform_from') or '', r)
+        dx, dy = _num(r.get('shift_x_m')), _num(r.get('shift_y_m'))
+        if dx is None or dy is None:                 # local: the transformation of another mosaic, its median shift
+            dx, dy = _num(src.get('shift_x_m')), _num(src.get('shift_y_m'))
+        shift = f'{dx:.2f}, {dy:.2f}' if dx is not None and dy is not None else ''
+        msg = r.get('message') or ''
+        own = bool(r.get('reliability') not in ('', None) or r.get('n_points') not in ('', None))  # measured itself
+        if r['status'] == 'failed':
+            res, shift, q, note = 'NOT aligned', '', '', msg
+        elif r['status'] == 'anchor':
+            res, q, note = 'anchor', '', 'not moved'
+        else:
+            res = 'CHECK' if msg.startswith('CHECK') else 'aligned'
+            rel, npts = _num(r.get('reliability')), _num(r.get('n_points'))
+            q = (f'{npts:.0f} points' if npts is not None else '') + (', ' if npts is not None and rel else '') + (
+                f'reliability {rel:.0f} %' if rel is not None else '')
+            if not own:
+                note = msg or f'transformation of {src["epoch"]} (same geometry)'
+            else:
+                note = msg
+        if len(note) > 110:
+            note = note[:107] + '...'
+        lines.append(f'  {r["epoch"]:<{w}}  {res:<12}  {shift:>16}  {q:<18}  {note}'.rstrip())
+    lines.append('')
+    check = [r['epoch'] for r in ok if (r.get('message') or '').startswith('CHECK')]
+    if check:
+        lines.append(f'CHECK: {len(check)} mosaic(s) whose own measure differs from the shift of their group: '
+                     + ', '.join(check) + '. They received the shift of the group; if they do not have the same '
+                     'geometry (another chunk, another drone), align them apart (plan, or epochs).')
+    if ok:
+        lines.append(f'Aligned mosaics: {out_dir}')
+    if failed:
+        lines.append(f'The {len(failed)} mosaic(s) NOT aligned are not in this folder: the next steps (aggregate_mosaics()) '
+                     f'will not have them.')
+        # several mosaics measured with the same shift: probably the same geometry (one chunk)
+        measured = [(r['epoch'], _num(r['shift_x_m']), _num(r['shift_y_m'])) for r in ok
+                    if r['status'] == 'done' and r.get('transform_from') == r['epoch']
+                    and _num(r['shift_x_m']) is not None]
+        same = _shift_groups(measured, max(1.0, 2 * ref_resolution))
+        if not shared and len(same) >= 2:
+            mx = sorted(x for _, x, _ in same)[len(same) // 2]
+            my = sorted(y for _, _, y in same)[len(same) // 2]
+            lines += ['',
+                      f'{len(same)} of the {len(measured)} mosaics measured have the same shift, about ({mx:.2f}, {my:.2f}) m: '
+                      + ', '.join(e for e, _, _ in same) + '.',
+                      'If the mosaics come from the same Time-SIFT chunk (same geometry), the mosaics not aligned need '
+                      'this shift too:',
+                      '  run again with same_geometry = TRUE (all the mosaics of the folder: one chunk), or plan = '
+                      'data.frame(date, chunk) (several chunks):',
+                      '  one shift per chunk, measured on the mosaics where it succeeds, is applied to all its mosaics '
+                      '(the mosaics of a chunk are all aligned again).']
+        tips = [f'larger matching windows: window_size (now {_m(window_size, ref_resolution)})']
+        if method == 'global':
+            tips += ['window_pos = c(x, y): the centre of the window on a zone with contrast (default: centre of the overlap)',
+                     f'min_reliability lower than {min_reliability} %, with a small max_shift (now '
+                     f'{_m(max_shift, ref_resolution)}) to reject far false matches: check the shifts found',
+                     'method = "local"']
+        else:
+            tips += [f'min_reliability lower than {min_reliability} % (e.g. 30), with a small max_shift (now '
+                     f'{_m(max_shift, ref_resolution)})', 'method = "global" if the mosaics are only offset']
+        if mode == 'fixed':
+            tips.append('mode = "previous": each date on the one before (closer season)')
+        lines += ['', 'Other options for the mosaics not aligned (?align_mosaics; journal column message: the cause):']
+        lines += [f'  - {t}' for t in tips]
+        lines.append('Running the same command again retries only the mosaics not aligned.')
+    lines += [f'Journal: {f_journal}', rule]
+    log('\n'.join(lines))
 
 
 def _quiet_gdal_warnings(out_dir):
